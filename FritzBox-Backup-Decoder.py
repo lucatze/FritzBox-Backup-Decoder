@@ -278,6 +278,82 @@ class FritzBoxDecoder:
             results.append(match.group(1))
         return results
 
+    def _iter_block_entries(self, text: str, block_name: str):
+        """Yield the body of every entry of a repeated block, brace-aware.
+
+        AVM writes repeated entries as one block name followed by several
+        brace-delimited bodies:
+
+            targets { ...first target... } { ...second target... }
+
+        Regular expressions cannot track nesting, so walk the text counting
+        braces instead. Unlike _extract_blocks() this copes with bodies nested
+        to any depth.
+        """
+        match = re.search(rf'(?<!\w){re.escape(block_name)}\s*(?=\{{)', text)
+        if not match:
+            return
+
+        position = match.end()
+        while position < len(text) and text[position] == "{":
+            depth = 0
+            index = position
+            while index < len(text):
+                if text[index] == "{":
+                    depth += 1
+                elif text[index] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                index += 1
+            if depth != 0:
+                return  # unbalanced braces, refuse to guess
+            yield text[position + 1:index]
+
+            # Entries are separated by "} {", so skip whitespace and look for
+            # another body before giving up.
+            position = index + 1
+            while position < len(text) and text[position] in " \t\r\n":
+                position += 1
+
+    def _get_nested_block(self, text: str, block_name: str) -> str:
+        """Return the body of the first `block_name { ... }`, brace-aware."""
+        for body in self._iter_block_entries(text, block_name):
+            return body
+        return ""
+
+    def _get_isp_credentials(self, ar7: str) -> tuple:
+        """Find the provider login in ar7cfg > targets > local.
+
+        Returns (username, password, target_name). One `targets` entry exists
+        per connection target - typically "internet" and "voip" - and only the
+        internet one carries the provider login, so the lookup must be scoped
+        to a single entry. Searching the whole of ar7.cfg would return whatever
+        username/passwd happens to appear first in the file.
+
+        Prefers the target named "internet" and falls back to the first target
+        holding a non-empty username.
+        """
+        fallback = ("", "", "")
+
+        for entry in self._iter_block_entries(ar7, "targets"):
+            local = self._get_nested_block(entry, "local")
+            if not local:
+                continue
+
+            username = self._get_cfg_encrypted(local, "username") or self._get_cfg_value(local, "username")
+            password = self._get_cfg_encrypted(local, "passwd") or self._get_cfg_value(local, "passwd")
+            if not username or username == "[HASH_MISMATCH]":
+                continue
+
+            name = self._get_cfg_value(entry, "name")
+            if name == "internet":
+                return username, password, name
+            if not fallback[0]:
+                fallback = (username, password, name)
+
+        return fallback
+
     def _decode_b64_xml(self, section_name: str) -> ET.Element:
         """Decode a B64FILE section as XML, handling FritzBox quirks."""
         raw = self.b64_sections.get(section_name, b"")
@@ -396,21 +472,39 @@ class FritzBoxDecoder:
             "mtu": self._get_cfg_value(ar7, "mtu_cutback"),
         }
 
-        # PPPoE credentials (if present)
-        pppoe_user = self._get_cfg_encrypted(ar7, "pppoeuser") or self._get_cfg_value(ar7, "pppoeuser")
-        pppoe_pass = self._get_cfg_encrypted(ar7, "pppoepwd") or self._get_cfg_encrypted(ar7, "ppppasswd")
-        if pppoe_user:
-            config["pppoe_username"] = pppoe_user
-        if pppoe_pass:
-            config["pppoe_password"] = pppoe_pass
+        # ISP credentials, scoped to the connection target that owns them.
+        # See _get_isp_credentials() for why a file-wide search is wrong here.
+        isp_user, isp_pass, isp_target = self._get_isp_credentials(ar7)
+        if isp_user:
+            config["pppoe_username"] = isp_user
+        if isp_pass:
+            config["pppoe_password"] = isp_pass
+        if isp_target:
+            config["pppoe_target"] = isp_target
 
-        # Serial/mobile config
-        serial_user = self._get_cfg_encrypted(ar7, "username") or self._get_cfg_value(ar7, "username")
-        serial_pass = self._get_cfg_encrypted(ar7, "passwd")
-        if serial_user and serial_user != "[HASH_MISMATCH]":
-            config["serial_username"] = serial_user
-        if serial_pass and serial_pass != "[HASH_MISMATCH]":
-            config["serial_password"] = serial_pass
+        # Other firmware generations store the same credentials under dedicated
+        # top-level key names, so keep those as a fallback.
+        if "pppoe_username" not in config:
+            legacy_user = self._get_cfg_encrypted(ar7, "pppoeuser") or self._get_cfg_value(ar7, "pppoeuser")
+            if legacy_user:
+                config["pppoe_username"] = legacy_user
+        if "pppoe_password" not in config:
+            legacy_pass = self._get_cfg_encrypted(ar7, "pppoepwd") or self._get_cfg_encrypted(ar7, "ppppasswd")
+            if legacy_pass:
+                config["pppoe_password"] = legacy_pass
+
+        # Mobile/serial dial-up, scoped to its own block and reported only when
+        # that interface is actually enabled. On a DSL box the block holds
+        # inactive vendor defaults - mode = serialmode_off, a stock APN and a
+        # placeholder login - which must not be presented as credentials.
+        serial = self._get_nested_block(ar7, "serialcfg")
+        if serial and self._get_cfg_value(serial, "mode") not in ("", "serialmode_off"):
+            serial_user = self._get_cfg_encrypted(serial, "username") or self._get_cfg_value(serial, "username")
+            serial_pass = self._get_cfg_encrypted(serial, "passwd") or self._get_cfg_value(serial, "passwd")
+            if serial_user and serial_user != "[HASH_MISMATCH]":
+                config["serial_username"] = serial_user
+            if serial_pass and serial_pass != "[HASH_MISMATCH]":
+                config["serial_password"] = serial_pass
 
         # WAN interfaces
         interfaces = []
